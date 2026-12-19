@@ -1,0 +1,227 @@
+name: Get Dec14 Materials Privately
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Cache Python packages
+      id: cache-pip
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.pythonLocation }}/lib/python*/site-packages
+        key: pip-${{ hashFiles('requirements.txt') }}
+    - name: Install Python dependencies
+      if: steps.cache-pip.outputs.cache-hit != 'true'
+      run: pip install -r requirements.txt
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg libcairo2
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+    - name: Install local math renderer
+      run: npm ci --omit=dev
+    - name: Cache ASR models
+      id: cache-models
+      uses: actions/cache@v4
+      with:
+        path: |
+          sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+          silero_vad.onnx
+        key: asr-models-sense-voice-2024-07-17
+    - name: Download ASR models
+      if: steps.cache-models.outputs.cache-hit != 'true'
+      run: |
+        wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+        tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+        rm sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+        wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+    - name: Cache RapidOCR models
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/rapidocr
+        key: rapidocr-onnx-default-v1
+    - name: Install PPTX export support
+      run: python -m pip install python-pptx==1.0.2
+    - name: Extract Dec14 slides, complete transcript and PPT OCR
+      env:
+        StuId: ${{ secrets.STUID }}
+        UISPsw: ${{ secrets.UISPSW }}
+        UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+        COURSE_IDS: '37292'
+        USE_OFFICIAL_TRANSCRIPT: '1'
+        DATA_DIR: data_dec14_materials
+        DB_PATH: data_dec14_materials/icourse.db
+      run: |-
+        python -u - <<'PY'
+        from pathlib import Path
+        from io import BytesIO
+        import json,zipfile
+        COURSE="37292"
+        DATE="2026-12-14"
+        OUT=Path(".private-dec14")
+        LIMIT=18*1024*1024
+        PUBLIC_KEY=b'-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA4bjXNVH0+VfV4Wx6hmGL\nISELUre3RuuCReqiAr9+PthIEOyKU8p3S/zH0aaksjTE8YRwhssg4+aTv0+6mbWi\nVygTXIUQJQ2azrc4K6Ekj2D2sG7kVzKibdUi5DV7yI1aGo0CXuvlWTfB3yS9XrW+\nfgOBaq5NzGCQXyGLOo1g5Xyqzh8G3bJhCQ6W/qTfWGJ/xMOWmfdpPjea1sphm6VK\naD2A9ESYSX9u7sbb40oWDG7SlTDHcjaDdj8KUJHLB9QJgd3jGSe6mdjTdDjThnGS\nd3jmScEShyAjmcQXsy3UPItBL19Sim082nRc+SJcJ0KYbZVeJ7m2JVei373DjjdK\n8d/t4wGt6zrnXVzT4dCuF//7uewyT49EtWCmr8HYHyWEYKtnyn1TQjP/UTz36Epr\nVtnVW4400J3wGCj9aeq+6UMlMd/flLkePOLPEsIMg57dKiRd9ZhHsDigDiUM/6RJ\nsj/PdWRSOKrJmxOPdzqBuZ8zee8z6apJBJ9EIjjMBjmNAgMBAAE=\n-----END PUBLIC KEY-----'
+
+        def select_lectures(detail):
+            matches = [dict(x) for x in detail["lectures"]
+                       if x.get("date") == DATE and x.get("has_playback")]
+            if not matches:
+                raise RuntimeError("No released recording found for the requested date.")
+            return dict(detail, lectures=matches)
+
+        def build_slides(images, sub_id, root=OUT):
+            from PIL import Image
+            from pptx import Presentation
+            from pptx.util import Inches
+            if not str(sub_id).isdigit() or not images:
+                raise ValueError("A numeric lecture identifier and slide images are required.")
+            folder = root / str(sub_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            groups, group, size = [], [], 0
+            for page, data in sorted(images.items()):
+                with Image.open(BytesIO(data)) as original:
+                    image = original.convert("RGB")
+                image.thumbnail((1920, 1440))
+                path = folder / f"slide-{page:04d}.jpg"
+                image.save(path, "JPEG", quality=88, optimize=True)
+                image.close()
+                image_size = path.stat().st_size
+                if group and size + image_size > 8 * 1024 * 1024:
+                    groups.append(group)
+                    group, size = [], 0
+                group.append((page, path))
+                size += image_size
+            if group:
+                groups.append(group)
+            result = []
+            for number, pages in enumerate(groups, 1):
+                stem = folder / f"PPT_screenshots_{DATE}_{sub_id}_part{number:02d}"
+                opened = [Image.open(path).convert("RGB") for _, path in pages]
+                try:
+                    pdf = stem.with_suffix(".pdf")
+                    opened[0].save(pdf, "PDF", save_all=True,
+                                   append_images=opened[1:], resolution=144, quality=88)
+                    presentation = Presentation()
+                    presentation.slide_width = Inches(12)
+                    presentation.slide_height = int(
+                        presentation.slide_width * opened[0].height / opened[0].width)
+                    sw, sh = presentation.slide_width, presentation.slide_height
+                    for (page, path), image in zip(pages, opened):
+                        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+                        scale = min(sw / image.width, sh / image.height)
+                        width, height = round(image.width * scale), round(image.height * scale)
+                        slide.shapes.add_picture(str(path), (sw-width)//2, (sh-height)//2,
+                                                 width=width, height=height)
+                        slide.notes_slide.notes_text_frame.text = (
+                            f"Course {COURSE}; lecture {DATE}; source slide {page}. "
+                            "This slide is an image of the course recording, not editable source text.")
+                    pptx = stem.with_suffix(".pptx")
+                    presentation.save(pptx)
+                finally:
+                    for image in opened:
+                        image.close()
+                result.extend([pdf, pptx])
+            if any(path.stat().st_size > LIMIT for path in result):
+                raise RuntimeError("An attachment exceeds the email size limit.")
+            print(f"[Slides] Exported {len(images)} image slides as PDF and PPTX.", flush=True)
+            return result
+
+
+        def seal_outputs():
+            from Crypto.PublicKey import RSA
+            from Crypto.Cipher import PKCS1_OAEP, AES
+            from Crypto.Hash import SHA256
+            from Crypto.Random import get_random_bytes
+            files=[p for p in OUT.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf",".pptx",".txt",".json"}]
+            if not files:
+                return
+            archive=BytesIO()
+            with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
+                for path in files:
+                    z.write(path,path.relative_to(OUT).as_posix())
+            key=get_random_bytes(32)
+            wrapped=PKCS1_OAEP.new(RSA.import_key(PUBLIC_KEY),hashAlgo=SHA256).encrypt(key)
+            nonce=get_random_bytes(12)
+            magic=b"ICSDEC14\x01"
+            cipher=AES.new(key,AES.MODE_GCM,nonce=nonce,mac_len=16)
+            cipher.update(magic+wrapped)
+            encrypted,tag=cipher.encrypt_and_digest(archive.getvalue())
+            (OUT/"materials-2026-12-14.enc").write_bytes(magic+len(wrapped).to_bytes(2,"big")+wrapped+nonce+tag+encrypted)
+            print(f"[Bundle] Encrypted {len(files)} output files.",flush=True)
+
+        def run():
+            import main
+            from src.runtime import config
+            from src.api.icourse import ICourseClient
+            from src.data.database import Database
+            from src.runtime.reporter import Reporter
+            from src.runtime.scheduler import Scheduler
+            from src.ai.transcriber import Transcriber
+            from src.pipeline.lecture_runner import LectureRunner
+            config.COURSE_IDS=[COURSE]
+            config.USE_OFFICIAL_TRANSCRIPT=True
+            OUT.mkdir(parents=True,exist_ok=True)
+            reporter=Reporter()
+            client=ICourseClient(main.login_with_retry())
+            detail=select_lectures(client.get_course_detail(COURSE))
+            db=Database()
+            db.upsert_course(COURSE,detail["title"],detail["teacher"])
+            scheduler=Scheduler(reporter=reporter)
+            runner=LectureRunner(client,db,scheduler,Transcriber(),None,reporter)
+            metadata={"course_id":COURSE,"course_title":detail["title"],"teacher":detail["teacher"],"date":DATE,"lectures":[]}
+            try:
+                for lecture in detail["lectures"]:
+                    sid=str(lecture["sub_id"])
+                    db.insert_lecture(sid,COURSE,lecture.get("sub_title",""),DATE)
+                    print(f"[Scope] {detail['title']} {DATE} lecture {sid}",flush=True)
+                    runner.prefetch_first(COURSE,sid)
+                    handle=runner._ppt.submit(client,COURSE,sid,defer_ocr=True)
+                    if handle._presubmit_failed:
+                        raise RuntimeError("Some slide images failed to download.")
+                    build_slides(dict(handle._images or {}),sid)
+                    seal_outputs()
+                    transcript,segments=runner._get_transcript(None,COURSE,sid)
+                    if not transcript:
+                        raise RuntimeError("No complete transcript was obtained.")
+                    folder=OUT/sid
+                    (folder/"transcript.txt").write_text(transcript,encoding="utf-8")
+                    (folder/"transcript_segments.json").write_text(json.dumps(segments,ensure_ascii=False),encoding="utf-8")
+                    stats=handle.drain()
+                    pages=db.get_done_ppt_pages(sid)
+                    (folder/"ppt_ocr.json").write_text(json.dumps(pages,ensure_ascii=False,indent=2),encoding="utf-8")
+                    (folder/"ppt_ocr.txt").write_text("\n\n".join(f"Page {p['page_num']} / {p['created_sec']}s\n{p['text']}" for p in pages),encoding="utf-8")
+                    metadata["lectures"].append({"sub_id":sid,"title":lecture.get("sub_title",""),"date":DATE,"transcript_characters":len(transcript),"ocr_pages":len(pages),"ocr_failed":stats.failed})
+                    (OUT/"metadata.json").write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding="utf-8")
+                    runner._release_audio(sid)
+                    seal_outputs()
+                print("[SUCCESS] Requested lecture materials are ready for private download.",flush=True)
+            finally:
+                scheduler.shutdown()
+                seal_outputs()
+
+        if __name__=="__main__":
+            run()
+
+        PY
+    - name: Upload encrypted lecture materials
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dec14-materials-private
+        path: .private-dec14/materials-2026-12-14.enc
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: warn
