@@ -1,0 +1,274 @@
+name: Export Dec14 PPT and Summary
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Cache Python packages
+      id: cache-pip
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.pythonLocation }}/lib/python*/site-packages
+        key: pip-${{ hashFiles('requirements.txt') }}
+    - name: Install Python dependencies
+      if: steps.cache-pip.outputs.cache-hit != 'true'
+      run: pip install -r requirements.txt
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg libcairo2
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+    - name: Install local math renderer
+      run: npm ci --omit=dev
+    - name: Cache ASR models
+      id: cache-models
+      uses: actions/cache@v4
+      with:
+        path: |
+          sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+          silero_vad.onnx
+        key: asr-models-sense-voice-2024-07-17
+    - name: Download ASR models
+      if: steps.cache-models.outputs.cache-hit != 'true'
+      run: |
+        wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+        tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+        rm sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
+        wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+    - name: Cache RapidOCR models
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/rapidocr
+        key: rapidocr-onnx-default-v1
+    - name: Install PPTX export support
+      run: python -m pip install python-pptx==1.0.2
+    - name: Export only 2026-12-14 PPT and summary to configured mailbox
+      env:
+        StuId: ${{ secrets.STUID }}
+        UISPsw: ${{ secrets.UISPSW }}
+        UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+        COURSE_IDS: '37292'
+        USE_OFFICIAL_TRANSCRIPT: '1'
+        DATA_DIR: data_dec14
+        DB_PATH: data_dec14/icourse.db
+        SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+        SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+        RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+        DASHSCOPE_BASE_URL: ${{ secrets.DASHSCOPE_BASE_URL }}
+        DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
+      run: |-
+        python -u - <<'PY'
+        """Export only the requested lecture; deliver private outputs by configured email."""
+        from pathlib import Path
+        from io import BytesIO
+        from email.message import EmailMessage
+        import smtplib
+        import threading
+        import time
+
+        COURSE = "37292"
+        DATE = "2026-12-14"
+        OUT = Path(".private-dec14")
+        LIMIT = 18 * 1024 * 1024
+
+
+        def select_lectures(detail):
+            matches = [dict(x) for x in detail["lectures"]
+                       if x.get("date") == DATE and x.get("has_playback")]
+            if not matches:
+                raise RuntimeError("No released recording found for the requested date.")
+            return dict(detail, lectures=matches)
+
+
+        def build_slides(images, sub_id, root=OUT):
+            from PIL import Image
+            from pptx import Presentation
+            from pptx.util import Inches
+            if not str(sub_id).isdigit() or not images:
+                raise ValueError("A numeric lecture identifier and slide images are required.")
+            folder = root / str(sub_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            groups, group, size = [], [], 0
+            for page, data in sorted(images.items()):
+                with Image.open(BytesIO(data)) as original:
+                    image = original.convert("RGB")
+                image.thumbnail((1920, 1440))
+                path = folder / f"slide-{page:04d}.jpg"
+                image.save(path, "JPEG", quality=88, optimize=True)
+                image.close()
+                image_size = path.stat().st_size
+                if group and size + image_size > 8 * 1024 * 1024:
+                    groups.append(group)
+                    group, size = [], 0
+                group.append((page, path))
+                size += image_size
+            if group:
+                groups.append(group)
+            result = []
+            for number, pages in enumerate(groups, 1):
+                stem = folder / f"PPT_screenshots_{DATE}_{sub_id}_part{number:02d}"
+                opened = [Image.open(path).convert("RGB") for _, path in pages]
+                try:
+                    pdf = stem.with_suffix(".pdf")
+                    opened[0].save(pdf, "PDF", save_all=True,
+                                   append_images=opened[1:], resolution=144, quality=88)
+                    presentation = Presentation()
+                    presentation.slide_width = Inches(12)
+                    presentation.slide_height = int(
+                        presentation.slide_width * opened[0].height / opened[0].width)
+                    sw, sh = presentation.slide_width, presentation.slide_height
+                    for (page, path), image in zip(pages, opened):
+                        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+                        scale = min(sw / image.width, sh / image.height)
+                        width, height = round(image.width * scale), round(image.height * scale)
+                        slide.shapes.add_picture(str(path), (sw-width)//2, (sh-height)//2,
+                                                 width=width, height=height)
+                        slide.notes_slide.notes_text_frame.text = (
+                            f"Course {COURSE}; lecture {DATE}; source slide {page}. "
+                            "This slide is an image of the course recording, not editable source text.")
+                    pptx = stem.with_suffix(".pptx")
+                    presentation.save(pptx)
+                finally:
+                    for image in opened:
+                        image.close()
+                result.extend([pdf, pptx])
+            if any(path.stat().st_size > LIMIT for path in result):
+                raise RuntimeError("An attachment exceeds the email size limit.")
+            print(f"[Slides] Exported {len(images)} image slides as PDF and PPTX.", flush=True)
+            return result
+
+
+        def send_files(items, files, cfg, smtp_factory=smtplib.SMTP_SSL):
+            if not items or any(item.get("date") != DATE for item in items):
+                raise RuntimeError("Refusing to send notes from another lecture date.")
+            if not files:
+                raise RuntimeError("No PPT files were generated.")
+            OUT.mkdir(parents=True, exist_ok=True)
+            summary = "\n\n".join(
+                f"# {item['course_title']} / {item['sub_title']}\n\n{item['summary']}"
+                for item in items)
+            notes = OUT / f"Summary_{DATE}.md"
+            notes.write_text(summary, encoding="utf-8")
+            files = [notes] + list(files)
+            batches, batch, size = [], [], 0
+            for path in files:
+                length = path.stat().st_size
+                if length > LIMIT:
+                    raise RuntimeError("An attachment exceeds the email size limit.")
+                if batch and size + length > LIMIT:
+                    batches.append(batch)
+                    batch, size = [], 0
+                batch.append(path)
+                size += length
+            if batch:
+                batches.append(batch)
+            for index, attachments in enumerate(batches, 1):
+                message = EmailMessage()
+                message["Subject"] = f"[iCourse] 计算神经学 {DATE} PPT与总结 ({index}/{len(batches)})"
+                message["From"] = cfg.SMTP_EMAIL
+                message["To"] = cfg.RECEIVER_EMAIL
+                message.set_content(
+                    "附件仅包含计算神经学 2026年12月14日这一讲。\n"
+                    "PPTX为课件画面截图版，同时提供PDF及Markdown总结。\n"
+                    "带公式排版的总结已通过项目原有笔记邮件单独发送。\n")
+                types = {
+                    ".pdf": ("application", "pdf"),
+                    ".pptx": ("application", "vnd.openxmlformats-officedocument.presentationml.presentation"),
+                    ".md": ("text", "markdown"),
+                }
+                for path in attachments:
+                    major, minor = types[path.suffix]
+                    message.add_attachment(path.read_bytes(), maintype=major, subtype=minor,
+                                           filename=path.name)
+                for attempt in range(3):
+                    try:
+                        with smtp_factory(cfg.SMTP_HOST, cfg.SMTP_PORT, timeout=60) as server:
+                            server.login(cfg.SMTP_EMAIL, cfg.SMTP_PASSWORD)
+                            refused = server.send_message(message)
+                            if refused:
+                                raise RuntimeError("SMTP server refused the configured recipient.")
+                        print(f"[Files] Email {index}/{len(batches)} accepted by SMTP; "
+                              f"attachments={len(attachments)}.", flush=True)
+                        break
+                    except Exception as error:
+                        if attempt == 2:
+                            raise
+                        print(f"[Files] SMTP retry: {type(error).__name__}", flush=True)
+                        time.sleep(2 ** attempt)
+            return True
+
+
+        def run():
+            import main
+            from src.runtime import config
+            from src.api.icourse import ICourseClient
+            from src.pipeline.ppt_pipeline import PPTPipeline
+            from src.api.emailer import Emailer
+            config.COURSE_IDS = [COURSE]
+            config.USE_OFFICIAL_TRANSCRIPT = True
+            main._crawl_semester_catalog = lambda *args, **kwargs: None
+            original_detail = ICourseClient.get_course_detail
+            original_collect = PPTPipeline._collect_survivors
+            original_send = Emailer.send
+            assets, lock, delivered = {}, threading.Lock(), {"ok": False}
+
+            def detail(self, course_id):
+                if str(course_id) != COURSE:
+                    raise RuntimeError("Refusing a course outside the requested scope.")
+                selected = select_lectures(original_detail(self, course_id))
+                print(f"[Scope] {selected['title']} {DATE}: "
+                      f"{len(selected['lectures'])} released recording(s).", flush=True)
+                return selected
+
+            def collect(self, client, course_id, sub_id):
+                images, counts = original_collect(self, client, course_id, sub_id)
+                if counts["failed"]:
+                    raise RuntimeError("Some PPT images failed to download; refusing an incomplete export.")
+                if images:
+                    with lock:
+                        if str(sub_id) not in assets:
+                            assets[str(sub_id)] = build_slides(images, str(sub_id))
+                return images, counts
+
+            def send(self, items):
+                if not items or any(item.get("date") != DATE for item in items):
+                    raise RuntimeError("No valid notes for the requested date were generated.")
+                files = [path for paths in assets.values() for path in paths]
+                if not files:
+                    raise RuntimeError("No PPT export was generated.")
+                if not original_send(self, items):
+                    return False
+                delivered["ok"] = send_files(items, files, config)
+                return delivered["ok"]
+
+            ICourseClient.get_course_detail = detail
+            PPTPipeline._collect_survivors = collect
+            Emailer.send = send
+            main.run()
+            if not delivered["ok"]:
+                raise RuntimeError("PPT and summary delivery was not confirmed.")
+            print("[SUCCESS] Only 2026-12-14 PPT and notes were sent to the configured mailbox.",
+                  flush=True)
+
+
+        if __name__ == "__main__":
+            run()
+
+        PY
